@@ -1,0 +1,38 @@
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f1f4f3, #0e1412);
+  --surface: light-dark(#fff, #151d1b);
+  --ink: light-dark(#16201d, #e5eeeb);
+  --muted: light-dark(#52655f, #a8b9b3);
+  --line: light-dark(#d3dfda, #32443e);
+  --accent: light-dark(#086d5c, #50ccb2);
+  --on-accent: light-dark(#fff, #06201b);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 1rem/1.55 "Segoe UI", system-ui, sans-serif; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1rem clamp(1rem, 6vw, 6rem); border-bottom: 1px solid var(--line); }
+nav, .word-row { display: flex; align-items: center; flex-wrap: wrap; gap: 1rem; }
+a { color: var(--accent); text-underline-offset: .2em; }
+.brand { font-size: 1.45rem; font-weight: 700; text-decoration: none; }
+main { width: min(44rem, calc(100% - 2rem)); margin: 3rem auto; }
+h1 { font-size: clamp(2rem, 6vw, 3rem); letter-spacing: -.04em; margin: 0 0 1rem; }
+h2, form > label { font-size: 1.2rem; font-weight: 650; margin: 0 0 .5rem; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 1rem; padding: clamp(1rem, 4vw, 2rem); margin-bottom: 1rem; }
+form p { margin: .3rem 0 1rem; color: var(--muted); }
+textarea { display: block; font: inherit; color: inherit; background: var(--page); width: 100%; min-height: 5rem; resize: vertical; border: 1px solid var(--line); border-radius: .5rem; padding: .75rem; margin-bottom: 1rem; }
+button { font: inherit; font-weight: 600; border: 0; border-radius: .5rem; padding: .6rem 1rem; background: var(--accent); color: var(--on-accent); cursor: pointer; }
+button:disabled { opacity: .55; cursor: default; }
+ul { list-style: none; padding: 0; margin: .5rem 0; }
+li + li { border-top: 1px solid var(--line); }
+.word-row { padding: .75rem 0; overflow-wrap: anywhere; }
+.word-row strong { font-size: 1.25rem; }
+input { accent-color: var(--accent); width: 1.1rem; height: 1.1rem; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+[role="alert"] { color: light-dark(#9d281d, #ffaaa0); }
+.actions, .play-word { display: flex; align-items: center; flex-wrap: wrap; gap: .7rem; }
+.word-row .play-word { margin-inline-start: auto; }
+.practice-word { font-size: 2rem; font-weight: 650; margin-block: .5rem; }
+.tutor { border-top: 1px solid var(--line); margin-top: 1.5rem; }
+.tutor-message p { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0 1rem; }
+.tutor form { margin-top: 1rem; }
+.tutor [role="status"] { color: var(--muted); }

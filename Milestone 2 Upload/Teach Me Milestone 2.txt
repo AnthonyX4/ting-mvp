@@ -1,0 +1,502 @@
+Tīng · Teach me Milestone 2
+
+Please tutor me using my actual project code below. Keep explanations short. Ask me one question at a time and wait for my answer.
+
+Start at the Word Bank Play button for 茶 (tea). Follow its saved ID to the server and the private word-audio bucket. Before describing the second click, ask me to predict the filename, where the bytes come from, and how many times Gemini runs. Show me which test counts the calls.
+
+Then use 茶 and 菜单 (menu) to walk through each Practice direction. Ask me to trace the queue after Again, Got it and Got it. Have me predict what survives a page refresh and point to the code that explains why.
+
+Live demo results on December 2, 2026
+Two separate requests for 茶 returned the same 45,200 WAV bytes. The first came from Gemini and the second from Storage. In the browser, both directions reached Round complete. English-first showed tea until Reveal and play displayed 茶 and started playback. Refreshing a partially completed round let me start again with both words.
+
+Source files in click order
+
+
+===== app/bank/page.tsx =====
+
+import Link from "next/link";
+import { PlayWord } from "../play-word";
+import { readWords, type SavedWord } from "../../lib/words/store";
+
+export const dynamic = "force-dynamic";
+
+export default async function WordBank() {
+  let words: SavedWord[];
+  try {
+    words = await readWords();
+  } catch (error) {
+    return (
+      <>
+        <h1>Word Bank</h1>
+        <p role="alert">{error instanceof Error ? error.message : "Couldn’t read the word bank."}</p>
+        <a href="/bank">Retry</a>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <h1>Word Bank</h1>
+      {words.length === 0 ? (
+        <div className="panel">
+          <h2>Your bank is empty</h2>
+          <Link href="/">Add your first words</Link>
+        </div>
+      ) : (
+        <div className="panel">
+          <h2>Saved words</h2>
+          <Link href="/practice">Start Practice</Link>
+          <ul>
+            {words.map(word => (
+              <li key={word.id} className="word-row">
+                <strong lang="zh-Hans">{word.hanzi}</strong>
+                <span lang="zh-Latn">{word.pinyin}</span>
+                <span>{word.english}</span>
+                <PlayWord id={word.id} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
+
+===== app/play-word.tsx =====
+
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+
+export function PlayWord({ id, label = "Play", onPlay }: {
+  id: number;
+  label?: string;
+  onPlay?: () => void;
+}) {
+  const player = useRef<HTMLAudioElement>(null);
+  const [status, setStatus] = useState<"ready" | "loading" | "playing" | "error">("ready");
+
+  useEffect(() => {
+    const audio = player.current;
+    return () => {
+      audio?.pause();
+      audio?.removeAttribute("src");
+      audio?.load();
+    };
+  }, []);
+
+  function play() {
+    const audio = player.current;
+    if (!audio) return;
+    onPlay?.();
+    setStatus("loading");
+    audio.src = `/api/word-audio?id=${id}`;
+    void audio.play().catch(() => setStatus("error"));
+  }
+
+  const busy = status === "loading" || status === "playing";
+  return (
+    <span className="play-word">
+      <audio ref={player} preload="none" onPlaying={() => setStatus("playing")}
+        onEnded={() => setStatus("ready")} onError={() => setStatus("error")} />
+      <button type="button" disabled={busy} onClick={play}>
+        {status === "loading" && "Loading…"}
+        {status === "playing" && "Playing…"}
+        {status === "error" && "Retry audio"}
+        {status === "ready" && label}
+      </button>
+      {status === "error" && <span role="alert">Couldn’t play this word.</span>}
+    </span>
+  );
+}
+
+
+===== app/api/word-audio/route.ts =====
+
+import { getWordAudio } from "../../../lib/audio";
+import { readPronunciation } from "../../../lib/words/store";
+
+export async function GET(request: Request) {
+  const id = Number(new URL(request.url).searchParams.get("id"));
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return new Response("Choose a saved word.", { status: 400 });
+  }
+
+  try {
+    const word = await readPronunciation(id);
+    if (!word) return new Response("Word not found.", { status: 404 });
+    const { audio, source } = await getWordAudio(word);
+    return new Response(audio, { headers: {
+      "Content-Type": "audio/wav",
+      "Cache-Control": "private, no-store",
+      "X-Audio-Source": source,
+    } });
+  } catch {
+    return new Response("Couldn’t load the pronunciation. Try again.", { status: 502 });
+  }
+}
+
+
+===== lib/words/store.ts =====
+
+import "server-only";
+import { database } from "../supabase";
+import type { Word } from "./schema";
+
+export type SavedWord = Word & { id: number; created_at: string };
+
+export async function readPronunciation(id: number) {
+  const { data, error } = await database().from("words")
+    .select("hanzi, pinyin").eq("id", id).maybeSingle();
+  if (error) throw new Error("Couldn’t read the saved word.");
+  return data as Pick<Word, "hanzi" | "pinyin"> | null;
+}
+
+export async function insertWords(words: Word[]) {
+  // The unique constraint decides which rows win, even across simultaneous saves.
+  const { data, error } = await database().from("words")
+    .upsert(words, { onConflict: "hanzi,pinyin", ignoreDuplicates: true })
+    .select("id");
+  if (error) throw new Error("Couldn’t save words. Check the MVP database connection and setup, then retry.");
+  return { added: data.length, skipped: words.length - data.length };
+}
+
+export async function readWords(): Promise<SavedWord[]> {
+  const client = database();
+  const words: SavedWord[] = [];
+  const pageSize = 100;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await client.from("words")
+      .select("id, hanzi, pinyin, english, created_at")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw new Error("Couldn’t load the bank. Check the MVP database connection and setup, then retry.");
+    words.push(...data);
+    if (data.length < pageSize) return words;
+  }
+}
+
+
+===== lib/supabase.ts =====
+
+import "server-only";
+import { createClient } from "@supabase/supabase-js";
+
+export function database() {
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SECRET_KEY;
+  if (!url || !key) {
+    throw new Error("Set SUPABASE_URL and SUPABASE_SECRET_KEY in the MVP’s .env.local.");
+  }
+  return createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
+}
+
+
+===== lib/audio.ts =====
+
+import "server-only";
+import { createHash } from "node:crypto";
+import { google } from "@ai-sdk/google";
+import { generateSpeech } from "ai";
+import { database } from "./supabase";
+import type { Word } from "./words/schema";
+
+type Pronunciation = Pick<Word, "hanzi" | "pinyin">;
+
+function speechRequest(word: Pronunciation) {
+  return {
+    model: "gemini-3.8-flash-tts",
+    voice: "Kore",
+    language: "cmn-CN",
+    outputFormat: "wav",
+    text: word.hanzi,
+    instructions: `Speak only the given word in Standard Mandarin, pronounced ${word.pinyin}. Say it once, clearly, with accurate tones.`,
+  };
+}
+
+type Clip = { audio: Blob; source: "storage" | "gemini" };
+
+async function loadClip(path: string, request: ReturnType<typeof speechRequest>): Promise<Clip> {
+  const bucket = database().storage.from("word-audio");
+  const { data, error } = await bucket.download(path);
+  if (data) return { audio: data, source: "storage" };
+
+  // Only a missing object should spend a synthesis call.
+  if (!error || !("code" in error) || error.code !== "NoSuchKey") {
+    throw new Error("Couldn’t read the audio cache.");
+  }
+
+  console.info("[word-audio] Calling Gemini for", path);
+  const result = await generateSpeech({
+    ...request,
+    model: google.speech(request.model),
+    maxRetries: 0,
+  });
+  const audio = new Blob([new Uint8Array(result.audio.uint8Array)], { type: "audio/wav" });
+  const saved = await bucket.upload(path, audio, { contentType: "audio/wav" });
+  if (saved.error) throw new Error("Couldn’t save the pronunciation.");
+  return { audio, source: "gemini" };
+}
+
+// Overlapping clicks share the same work on the local server. Finished clips live in Storage.
+const pending = new Map<string, Promise<Clip>>();
+
+export function getWordAudio(word: Pronunciation): Promise<Clip> {
+  const request = speechRequest(word);
+  const hash = createHash("sha256").update(JSON.stringify(request)).digest("hex");
+  const path = `${hash}.wav`;
+  const existing = pending.get(path);
+  if (existing) return existing;
+
+  const clip = loadClip(path, request).finally(() => pending.delete(path));
+  pending.set(path, clip);
+  return clip;
+}
+
+
+===== supabase/setup.sql =====
+
+-- Run once in the SQL Editor of a fresh MVP project.
+begin;
+
+create table public.words (
+  id integer generated always as identity primary key,
+  hanzi text not null check (btrim(hanzi) <> ''),
+  pinyin text not null check (btrim(pinyin) <> ''),
+  english text not null check (btrim(english) <> ''),
+  created_at timestamptz not null default now(),
+  unique (hanzi, pinyin)
+);
+
+alter table public.words enable row level security;
+revoke all on public.words from public, anon, authenticated;
+grant select, insert on public.words to service_role;
+grant usage on sequence public.words_id_seq to service_role;
+
+-- Reserve private storage for the word audio introduced in Milestone 2.
+insert into storage.buckets (id, name, public)
+values ('word-audio', 'word-audio', false);
+
+commit;
+
+
+===== app/practice/page.tsx =====
+
+import Link from "next/link";
+import { readWords, type SavedWord } from "../../lib/words/store";
+import { Practice } from "./practice";
+
+export const dynamic = "force-dynamic";
+
+export default async function PracticePage() {
+  let words: SavedWord[];
+  try {
+    words = await readWords();
+  } catch {
+    return <><h1>Practice</h1><p role="alert">Couldn’t load your words.</p><a href="/practice">Retry</a></>;
+  }
+
+  return (
+    <>
+      <h1>Practice</h1>
+      {words.length > 0 ? <Practice words={words.reverse()} /> : (
+        <div className="panel">
+          <h2>Your bank is empty</h2>
+          <Link href="/">Add your first words</Link>
+        </div>
+      )}
+    </>
+  );
+}
+
+
+===== app/practice/practice.tsx =====
+
+"use client";
+
+import { useState } from "react";
+import type { SavedWord } from "../../lib/words/store";
+import { PlayWord } from "../play-word";
+
+type Direction = "Hear → meaning" | "English → say it";
+type Grade = "Again" | "Got it";
+
+export function Practice({ words }: { words: SavedWord[] }) {
+  const [direction, setDirection] = useState<Direction | null>(null);
+  const [queue, setQueue] = useState(words);
+  const [turn, setTurn] = useState(0);
+  const current = queue[0];
+
+  function start(choice: Direction) {
+    setDirection(choice);
+    setQueue(words);
+    setTurn(0);
+  }
+
+  function grade(choice: Grade) {
+    const remaining = queue.slice(1);
+    if (choice === "Again") remaining.push(current);
+    setQueue(remaining);
+    // A new turn hides the answer and stops audio, even if only one word remains.
+    setTurn(turn + 1);
+  }
+
+  if (!direction) {
+    return (
+      <section className="panel">
+        <h2>Choose a direction</h2>
+        <div className="actions">
+          <button onClick={() => start("Hear → meaning")}>Hear → meaning</button>
+          <button onClick={() => start("English → say it")}>English → say it</button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!current) {
+    return (
+      <section className="panel">
+        <h2>Round complete</h2>
+        <button onClick={() => setDirection(null)}>Practice again</button>
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel">
+      <h2>{direction}</h2>
+      <p>{queue.length} {queue.length === 1 ? "word" : "words"} left</p>
+      <PracticeCard key={turn} word={current} direction={direction} grade={grade} />
+    </section>
+  );
+}
+
+function PracticeCard({ word, direction, grade }: {
+  word: SavedWord;
+  direction: Direction;
+  grade: (choice: Grade) => void;
+}) {
+  const [revealed, setRevealed] = useState(false);
+  const englishFirst = direction === "English → say it";
+  return (
+    <>
+      {englishFirst && <p className="practice-word">{word.english}</p>}
+      {revealed && (
+        <div aria-live="polite">
+          <strong className="practice-word" lang="zh-Hans">{word.hanzi}</strong>
+          <p lang="zh-Latn">{word.pinyin}</p>
+          {!englishFirst && <p>{word.english}</p>}
+        </div>
+      )}
+      <div className="actions">
+        <PlayWord id={word.id}
+          label={englishFirst && !revealed ? "Reveal and play" : "Play"}
+          onPlay={englishFirst ? () => setRevealed(true) : undefined} />
+        {!englishFirst && !revealed && <button onClick={() => setRevealed(true)}>Reveal</button>}
+        {revealed && <>
+          <button onClick={() => grade("Again")}>Again</button>
+          <button onClick={() => grade("Got it")}>Got it</button>
+        </>}
+      </div>
+    </>
+  );
+}
+
+
+===== app/api/word-audio/route.test.ts =====
+
+import { beforeEach, expect, it, vi } from "vitest";
+import { GET } from "./route";
+
+const { download, upload, synthesize } = vi.hoisted(() => ({
+  download: vi.fn(),
+  upload: vi.fn(),
+  synthesize: vi.fn(),
+}));
+
+vi.mock("server-only", () => ({}));
+vi.mock("../../../lib/words/store", () => ({
+  readPronunciation: async () => ({ hanzi: "茶", pinyin: "chá" }),
+}));
+vi.mock("../../../lib/supabase", () => ({
+  database: () => ({ storage: { from: () => ({ download, upload }) } }),
+}));
+vi.mock("ai", () => ({ generateSpeech: synthesize }));
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  const files = new Map<string, Blob>();
+  download.mockImplementation(async (path: string) => {
+    const audio = files.get(path);
+    if (audio) return { data: audio, error: null };
+    return { data: null, error: { code: "NoSuchKey" } };
+  });
+  upload.mockImplementation(async (path: string, audio: Blob) => {
+    files.set(path, audio);
+    return { error: null };
+  });
+  synthesize.mockResolvedValue({ audio: { uint8Array: new Uint8Array([1, 2, 3]) } });
+});
+
+function playTea() {
+  return GET(new Request("http://localhost/api/word-audio?id=1"));
+}
+
+it("serves two separate playback requests with one synthesis call", async () => {
+  const first = await playTea();
+  const second = await playTea();
+  expect([first.status, second.status]).toEqual([200, 200]);
+  expect(first.headers.get("X-Audio-Source")).toBe("gemini");
+  expect(second.headers.get("X-Audio-Source")).toBe("storage");
+  expect(await second.arrayBuffer()).toEqual(await first.arrayBuffer());
+  expect(download).toHaveBeenCalledTimes(2);
+  expect(synthesize).toHaveBeenCalledTimes(1);
+  expect(upload).toHaveBeenCalledTimes(1);
+});
+
+it("shares synthesis for overlapping plays on this server", async () => {
+  const results = await Promise.all([playTea(), playTea()]);
+  expect(results.map(response => response.status)).toEqual([200, 200]);
+  expect(synthesize).toHaveBeenCalledTimes(1);
+});
+
+it("lets the learner retry a storage failure without spending a synthesis call", async () => {
+  download.mockResolvedValueOnce({ data: null, error: { code: "AccessDenied" } });
+  expect((await playTea()).status).toBe(502);
+  expect(synthesize).not.toHaveBeenCalled();
+  expect((await playTea()).status).toBe(200);
+});
+
+
+===== scripts/check-tea-audio.mjs =====
+
+import assert from "node:assert/strict";
+import { createClient } from "@supabase/supabase-js";
+
+// Run against the local app. Look up the learner's saved 茶 instead of assuming its ID.
+const database = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY);
+const { data: tea, error } = await database.from("words").select("id")
+  .eq("hanzi", "茶").eq("pinyin", "chá").single();
+assert.ok(tea && !error, "The MVP bank needs a saved 茶 (chá) for this check.");
+
+const port = process.argv[2] ?? "3100";
+const endpoint = `http://127.0.0.1:${port}/api/word-audio?id=${tea.id}`;
+async function play(number) {
+  const response = await fetch(endpoint, { cache: "no-store" });
+  assert.equal(response.status, 200, `Request ${number} failed`);
+  const source = response.headers.get("X-Audio-Source");
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.equal(bytes.toString("ascii", 0, 4), "RIFF");
+  assert.equal(bytes.toString("ascii", 8, 12), "WAVE");
+  console.log(`Request ${number}: ${source}, ${bytes.length} WAV bytes`);
+  return { source, bytes };
+}
+
+const first = await play(1);
+const second = await play(2);
+assert.ok(first.source === "gemini" || first.source === "storage");
+assert.equal(second.source, "storage");
+assert.ok(first.bytes.equals(second.bytes), "Both responses should contain the same recording.");
+console.log(first.source === "gemini" ? "Cold cache: one synthesis." : "Warm cache: zero syntheses.");
