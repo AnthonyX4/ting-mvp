@@ -1,4 +1,5 @@
 import "server-only";
+import { unstable_cache } from "next/cache";
 import { database } from "../supabase";
 import type { Word } from "./schema";
 
@@ -20,7 +21,7 @@ export async function insertWords(words: Word[]) {
   return { added: data.length, skipped: words.length - data.length };
 }
 
-export async function readWords(): Promise<SavedWord[]> {
+async function loadWords(): Promise<SavedWord[]> {
   const client = database();
   const words: SavedWord[] = [];
   const pageSize = 100;
@@ -35,3 +36,8 @@ export async function readWords(): Promise<SavedWord[]> {
     if (data.length < pageSize) return words;
   }
 }
+
+export const savedWordsTag = "saved-vocabulary";
+export const readWords = unstable_cache(loadWords, [savedWordsTag, process.env.SUPABASE_URL ?? ""], {
+  tags: [savedWordsTag],
+});

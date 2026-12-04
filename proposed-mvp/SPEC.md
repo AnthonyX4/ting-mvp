@@ -18,6 +18,8 @@ A learner types “ordering tea,” saves a few Mandarin words, then practices r
 
 ## Planned milestones
 
+After milestone 3, measure how soon repeat audio starts, test whether caching saved vocabulary speeds up Word Bank visits, and evaluate first-pass flashcard validation. Audio cache reuse and tutor time to first visible text already have recorded results. The [roadmap](ROADMAP.md) gives the comparisons and learning goals for this checkpoint.
+
 | Milestone | Learner experience | Demo |
 | --- | --- | --- |
 | 4 · Practice navigation | Use Previous and Next to browse a round. Only Again and Got it change which words still need practice. | Go from 茶 to 菜单 and back before grading. Both words are still pending. |

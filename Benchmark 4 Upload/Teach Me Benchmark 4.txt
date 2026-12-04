@@ -1,0 +1,199 @@
+Tīng · Teach me benchmark 4
+
+Act as my coding tutor. Ask me one question at a time and wait for my answer. Start by asking what one of the 12 requests represents. Trace one input from the Add Words form through generateAction, generateWords and the two schemas. Have me find where the benchmark joins that path. Ask why we disable SDK retries and how I would count a provider error followed by a valid retry. Have me explain why the six-direction prompt can pass with five cards, then use the tea example to test what I can claim about translation quality. End by asking me to explain the result in my own words. Give a hint when I get stuck.
+
+README.md · Measured results and reproduction
+
+#### First-pass flashcard validation
+
+On December 3, 2026, **12 of 12 requests (100%) produced a schema-valid preview on the first attempt** through the live Add Words generator. All six topics and all six English word lists passed. The denominator is the number of input requests. Each returned list contributes one result regardless of its length.
+
+| First-pass validation failures | First-pass provider errors | Requests retried | Succeeded on retry | Still failed after retry |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 0 | 0 | 0 |
+
+**Workload fixed before the run.** The runner submitted the following inputs sequentially in this order. The last list deliberately contains six words to exercise the five-card preview limit.
+
+| Input type | Exact prompt | Cards on first attempt |
+| --- | --- | ---: |
+| Topic | ordering tea | 3 |
+| English list | cat, rice, door | 3 |
+| Topic | finding the right train platform | 5 |
+| English list | borrow, return, renew | 3 |
+| Topic | describing the weather on a mountain hike | 5 |
+| English list | light, spring, watch | 3 |
+| Topic | asking a neighbor to turn down the music | 5 |
+| English list | red bean paste, sesame oil, rice vinegar | 3 |
+| Topic | explaining a missed deadline at work | 5 |
+| English list | yesterday, today, tomorrow, next week, last month | 5 |
+| Topic | checking into a hotel after midnight | 4 |
+| English list | north, south, east, west, left, right | 5 |
+
+**Attempt and retry rules.** A first attempt is the first call to `generateWords` for a fixed input, with no warm-up and `maxRetries: 0`. This disables automatic SDK retries that could conceal a failed provider call. Add Words normally uses the SDK default of up to two retries on eligible errors. The benchmark allows one explicit retry of the identical prompt after a validation failure or provider error. A recovery counts only in the retry column. Those 12 first attempts were the entire live run. [Generator](lib/words/generate.ts) · [Benchmark runner](scripts/benchmark-flashcards.mjs)
+
+**What passed.** The SDK must produce a `words` array of objects with string fields for `hanzi`, `pinyin` and `english`. The preview schema then requires one to five cards and trims each field before checking its length (1–300 characters). Missing or malformed structured output and rejected previews count as validation failures. API, transport and invalid provider-response errors count as provider errors. An unexpected runner error aborts the measurement. [Schemas](lib/words/schema.ts)
+
+**A translation error that passes.** A one-card list containing `{"hanzi":"茶","pinyin":"chá","english":"coffee"}` passes both schemas. 茶 (*chá*) means **tea**. “Coffee” meets every constraint on the English field. This constructed example was checked separately. The 100% result measures structural reliability on these 12 inputs. Translation accuracy would need its own evaluation.
+
+**Reproduce.** Run `npm run benchmark:flashcards` from the project root with the OpenAI key in `.env.local`. The runner calls the generator directly and prints each attempt and the totals. This run used OpenAI `gpt-6-luna`, Node 22.19.0, AI SDK 7.0.186, `@ai-sdk/openai` 4.0.126 and Zod 4.6.7. The generator version was SHA-256 `6244bf33aee1c2b171d68f0af2f7f0b360d0a6d2beacef5723271260bd847ade`, calculated over the working copies of `lib/words/generate.ts` followed by `lib/words/schema.ts` with LF line endings.
+
+For a guided walkthrough, attach [Teach Me Benchmark 4.txt](Benchmark%204%20Upload/Teach%20Me%20Benchmark%204.txt) to ChatGPT. It contains the tutor prompt, relevant source, fixed inputs and results.
+
+app/add-words.tsx · Form submission excerpt
+
+  function generate(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    setReceipt("");
+    setWords([]);
+    setSelected([]);
+    startGeneration(async () => {
+      try {
+        const result = await generateAction(topic);
+        if (result.words) setWords(result.words);
+        else setError(result.error);
+      } catch {
+        setError("The request was interrupted. Try generating again.");
+      }
+    });
+  }
+
+app/actions.ts · Generation action excerpt
+
+export async function generateAction(input: unknown) {
+  const topic = topicSchema.safeParse(input);
+  if (!topic.success) return { error: topic.error.issues[0].message };
+  if (!process.env.OPENAI_API_KEY) return { error: "Set OPENAI_API_KEY in the MVP’s .env.local, then retry." };
+
+  try {
+    return { words: await generateWords(topic.data) };
+  } catch {
+    return { error: "Couldn’t generate a valid word list. Try again or rephrase your topic. If this persists, check your OpenAI key and model access." };
+  }
+}
+
+lib/words/generate.ts
+
+import "server-only";
+import { openai } from "@ai-sdk/openai";
+import { generateText, Output } from "ai";
+import { modelOutputSchema, wordListSchema } from "./schema.ts";
+
+export const wordModel = "gpt-6-luna";
+
+export async function generateWords(topic: string, options: { maxRetries?: number } = {}) {
+  const { output } = await generateText({
+    model: openai(wordModel),
+    maxRetries: options.maxRetries,
+    instructions: "Suggest one to five distinct Mandarin words for the learner's topic or English word list. Use simplified hanzi, tone-marked pinyin and a short English meaning for each word.",
+    prompt: topic,
+    output: Output.object({ schema: modelOutputSchema }),
+  });
+
+  return wordListSchema.parse(output.words);
+}
+
+lib/words/schema.ts
+
+import { z } from "zod";
+
+// note that "Enter a..." is the error message
+export const topicSchema = z.string().trim().min(1, "Enter a topic or a few English words.").max(300);
+
+// The model supplies three strings. PostgreSQL supplies the ID and timestamp later.
+const modelWord = z.object({  
+  hanzi: z.string(),
+  pinyin: z.string(),
+  english: z.string(),
+});
+
+// what LLM output schema should follow
+export const modelOutputSchema = z.object({ words: z.array(modelWord) });
+
+// Apply the same rules before showing a preview and before accepting a save.
+// what app accepts
+const field = z.string().trim().min(1).max(300);
+
+const wordSchema = z.object({ hanzi: field, pinyin: field, english: field });
+
+export const wordListSchema = z.array(wordSchema).min(1).max(5);
+
+export type Word = z.infer<typeof wordSchema>;
+
+scripts/benchmark-flashcards.mjs
+
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { APICallError, InvalidResponseDataError, NoObjectGeneratedError, NoOutputGeneratedError } from "ai";
+import { ZodError } from "zod";
+import { generateWords, wordModel } from "../lib/words/generate.ts";
+import { topicSchema } from "../lib/words/schema.ts";
+
+// Fixed before the run. Every row gets one first attempt, in order, with no warm-up.
+const inputs = [
+  ["topic", "ordering tea"],
+  ["list", "cat, rice, door"],
+  ["topic", "finding the right train platform"],
+  ["list", "borrow, return, renew"],
+  ["topic", "describing the weather on a mountain hike"],
+  ["list", "light, spring, watch"],
+  ["topic", "asking a neighbor to turn down the music"],
+  ["list", "red bean paste, sesame oil, rice vinegar"],
+  ["topic", "explaining a missed deadline at work"],
+  ["list", "yesterday, today, tomorrow, next week, last month"],
+  ["topic", "checking into a hotel after midnight"],
+  ["list", "north, south, east, west, left, right"],
+];
+
+async function attempt(prompt) {
+  try {
+    const words = await generateWords(prompt, { maxRetries: 0 });
+    return { outcome: "valid", words: words.length };
+  } catch (error) {
+    if (error instanceof ZodError || NoObjectGeneratedError.isInstance(error) || NoOutputGeneratedError.isInstance(error)) {
+      return { outcome: "validation", reason: error.name };
+    }
+    if (APICallError.isInstance(error) || InvalidResponseDataError.isInstance(error)) {
+      return { outcome: "provider", reason: error.name, status: error.statusCode };
+    }
+    throw error; // A harness or programming error invalidates the run.
+  }
+}
+
+if (!process.env.OPENAI_API_KEY) throw new Error("Set OPENAI_API_KEY before running this benchmark.");
+for (const [, input] of inputs) topicSchema.parse(input);
+
+// Fingerprint the working generator and schemas, including uncommitted edits.
+const version = createHash("sha256");
+for (const file of ["generate.ts", "schema.ts"]) {
+  const source = readFileSync(new URL(`../lib/words/${file}`, import.meta.url), "utf8");
+  version.update(source.replaceAll("\r\n", "\n"));
+}
+console.log({ model: wordModel, generatorSHA256: version.digest("hex") });
+
+const rows = [];
+for (const [kind, input] of inputs) {
+  const first = await attempt(input);
+  const retry = first.outcome === "valid" ? null : await attempt(input);
+  const row = { kind, input, first, retry };
+  rows.push(row);
+  console.log(JSON.stringify(row));
+}
+
+const firstValid = rows.filter(row => row.first.outcome === "valid").length;
+const retried = rows.filter(row => row.retry);
+const recovered = retried.filter(row => row.retry.outcome === "valid").length;
+console.log({
+  requests: rows.length,
+  firstValid,
+  firstPassPercent: 100 * firstValid / rows.length,
+  firstValidationFailures: rows.filter(row => row.first.outcome === "validation").length,
+  firstProviderErrors: rows.filter(row => row.first.outcome === "provider").length,
+  retries: retried.length,
+  recovered,
+  stillFailed: retried.length - recovered,
+});
+
+package.json · Benchmark command
+
+node --env-file=.env.local --conditions=react-server scripts/benchmark-flashcards.mjs

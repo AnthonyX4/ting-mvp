@@ -1,9 +1,11 @@
 "use server";
 
-import { revalidatePath } from "next/cache";
+import { updateTag } from "next/cache";
 import { generateWords } from "../lib/words/generate";
 import { topicSchema, wordListSchema } from "../lib/words/schema";
-import { insertWords } from "../lib/words/store";
+import { insertWords, savedWordsTag } from "../lib/words/store";
+
+// validate the input, verify the API key exists, and call the generation service.
 
 export async function generateAction(input: unknown) {
   const topic = topicSchema.safeParse(input);
@@ -23,7 +25,7 @@ export async function saveAction(input: unknown) {
 
   try {
     const result = await insertWords(selection.data);
-    revalidatePath("/bank");
+    updateTag(savedWordsTag);
     return result;
   } catch (error) {
     return { error: error instanceof Error ? error.message : "Couldn’t save the selection. Try again." };

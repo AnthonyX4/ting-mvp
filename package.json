@@ -8,7 +8,9 @@
     "start": "next start --hostname 127.0.0.1 --port 3100",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "benchmark:flashcards": "node --env-file=.env.local --conditions=react-server scripts/benchmark-flashcards.mjs",
+    "benchmark:flashcard-latency": "node scripts/benchmark-flashcard-latency.mjs"
   },
   "dependencies": {
     "@ai-sdk/google": "4.0.129",

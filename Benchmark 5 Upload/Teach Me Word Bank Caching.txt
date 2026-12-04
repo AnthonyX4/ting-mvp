@@ -1,0 +1,582 @@
+Tīng · Does Next.js caching make the Word Bank load faster?
+
+Act as my coding tutor. Ask one question at a time and wait for my answer. Start by asking me to predict the number of database reads for the first visit, a warm visit from a new browser, and the first visit after a save. Use the code and trial data below. If I get stuck, give me one hint before explaining.
+
+Help me trace one visit from WordBank to loadWords and one Add Words save from the button to updateTag. Have me calculate the two medians and percentage change from the raw live trials. Ask why the first fill is separate, how the browser knows a word was painted, and why the 101-row run showed a smaller visible benefit. Finish by asking what the learner actually saw that proves freshness in both views.
+
+#### Word Bank time to first visible saved word
+
+**Keep the vocabulary cache for this MVP.** With the same 27 words in live Supabase, caching reduced median navigation-to-first-word time from **452 ms to 174 ms**. That saved **278 ms (61.5%)**. Every warm visit beat its paired baseline, and all ten warm visits avoided a database read.
+
+| Visit on December 3, 2026 | First visible word (ms) | Vocabulary reads per visit |
+| --- | ---: | ---: |
+| Initial production baseline, measured before editing | 1,636 | 1 |
+| Baseline warm-up just before comparison | 2,624 | 1 |
+| First cache fill | 1,040 | 1 |
+| Baseline, median of 10 | 452 | 1 |
+| Warm cache, median of 10 | 174 | 0 |
+
+The first three visits are outside the medians. Each column below is one consecutive pair, baseline first. The reduction is `100 × (452 − 174) / 452`.
+
+| Trial | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (ms) | 520 | 476 | 464 | 496 | 440 | 440 | 424 | 424 | 540 | 436 |
+| Warm (ms) | 180 | 216 | 204 | 112 | 152 | 136 | 132 | 168 | 212 | 188 |
+
+**What the learner waited for.** Two local production servers ran the same Server Components against the same database, with the same 100-row query and ordering. Each visit opened `/bank` directly in a new headless Edge context. The runner blocked link prefetches and service workers. It marked the first saved hanzi before paint and read its in-viewport render time from the browser’s Element Timing API, measured from navigation start. A SHA-256 digest of every rendered hanzi, pinyin and gloss in order matched across visits. A Node diagnostics subscriber on each server counted successful HTTP GET responses for the exact saved-list query, one per database page. All 20 timed visits passed. The environment was Windows, Node 22.19.0, Next.js 16.4.6 and Edge 158.0.4370.45. [Browser runner](scripts/benchmark-word-bank.mjs) · [Read counter](scripts/bank-read-counter.mjs)
+
+**What is cached.** On a miss, `loadWords()` reads all pages from Supabase, newest first with descending ID as the tie-breaker. Next’s Data Cache stores the returned array. Both pages still render on request. Word Bank displays that array newest first, and Practice reverses its copy to start with the oldest card. The existing app uses a single shared bank, so its cache key includes the Supabase project URL. [Shared query](lib/words/store.ts) · [Word Bank](app/bank/page.tsx) · [Practice](app/practice/page.tsx)
+
+**When it expires.** After a successful database save, the Add Words Server Action calls `updateTag(savedWordsTag)`. The next reader waits for the updated list and fills the cache for both pages. There is no time-based refresh. An edit made directly in the database bypasses this action and needs its own invalidation. [Save action](app/actions.ts)
+
+**What the learner saw after saving.** The cache was warm with 27 words and zero reads. Add Words generated **日晷 · rìguǐ · sundial** and confirmed one addition. On the very next direct Word Bank visit, Edge painted 日晷 first at **440 ms**. The server made **one** read, and the previous 27 rows followed in their original order. In a fresh **Hear → meaning** round, the runner clicked Reveal and Got it on every card. All 28 displayed the expected hanzi, pinyin and gloss in order, with 日晷 last. Practice finished the round with **zero** additional vocabulary reads. The word remains in the bank.
+
+**Two-page check.** The live bank fits one 100-row page. For a separate check, the same production builds and runner used 101 synthetic words in an isolated PostgreSQL 15.4 database behind PostgREST 16.6 on localhost. All rows had the same creation timestamp, exercising the ID tie-breaker. All 20 timed visits displayed the same ordered list. Each baseline visit made **two** reads (100 rows, then one), and each warm visit made **zero**. The baseline warm-up took 1,320 ms and the first cache fill took 924 ms, with two reads each.
+
+| Local database trial | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | Median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (ms) | 512 | 1,276 | 480 | 520 | 484 | 484 | 508 | 728 | 504 | 488 | 506 |
+| Warm (ms) | 520 | 508 | 484 | 484 | 484 | 472 | 524 | 520 | 472 | 460 | 484 |
+
+The local database saved **22 ms (4.3%)** at the median, with six faster pairs, three slower pairs and one tie. Both the database location and row count differed from the live run. The two workloads show that eliminating reads is repeatable, while the visible speedup depends on the workload. To repeat the pagination check, point both builds at the same isolated 101-row bank and run `compare` with a fresh cache.
+
+**Reproduce the comparison**
+
+1. Use two project copies with identical source, dependencies and database settings. In the baseline copy, export the original query directly as `readWords` and use the original `revalidatePath("/bank")` after saving. The pre-cache versions of `lib/words/store.ts` and `app/actions.ts` are available at commit `02e813a`. Use the tagged cache in the comparison copy. Run `npm ci` and `npm run build` in each. Start with a fresh comparison build directory so its Data Cache is empty.
+2. In one PowerShell terminal per build, run the following from that copy. Use port 3125 for the baseline and 3126 for the cached build. Each server needs a separate log and no other visitors during the trial.
+
+   ```powershell
+   $port = 3125
+   $env:BANK_READ_LOG = Join-Path $PWD ".next/word-bank-reads.log"
+   [IO.File]::WriteAllText($env:BANK_READ_LOG, "")
+   node --env-file=.env.local --import ./scripts/bank-read-counter.mjs ./node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port $port
+   ```
+
+3. In a third terminal, set `BASELINE_READ_LOG` and `CACHED_READ_LOG` to the absolute paths of those two logs. Visit each server’s home page once with `Invoke-WebRequest` to warm the server without reading the bank. Run the commands below in order. The final command generates and saves one word through the real UI. Choose a topic missing from the bank.
+
+   ```powershell
+   node scripts/benchmark-word-bank.mjs baseline
+   node scripts/benchmark-word-bank.mjs compare
+   node scripts/benchmark-word-bank.mjs freshness "Give me one Mandarin word for a sextant."
+   ```
+
+Before the change, the body now called loadWords was exported directly as readWords. Word Bank and Practice each invoked that query on every server request. After insertWords succeeded, saveAction called revalidatePath("/bank"). Compare that flow with the actual source below.
+
+Source file · lib/words/store.ts
+
+import "server-only";
+import { unstable_cache } from "next/cache";
+import { database } from "../supabase";
+import type { Word } from "./schema";
+
+export type SavedWord = Word & { id: number; created_at: string };
+
+export async function readPronunciation(id: number) {
+  const { data, error } = await database().from("words")
+    .select("hanzi, pinyin").eq("id", id).maybeSingle();
+  if (error) throw new Error("Couldn’t read the saved word.");
+  return data as Pick<Word, "hanzi" | "pinyin"> | null;
+}
+
+export async function insertWords(words: Word[]) {
+  // The unique constraint decides which rows win, even across simultaneous saves.
+  const { data, error } = await database().from("words")
+    .upsert(words, { onConflict: "hanzi,pinyin", ignoreDuplicates: true })
+    .select("id");
+  if (error) throw new Error("Couldn’t save words. Check the MVP database connection and setup, then retry.");
+  return { added: data.length, skipped: words.length - data.length };
+}
+
+async function loadWords(): Promise<SavedWord[]> {
+  const client = database();
+  const words: SavedWord[] = [];
+  const pageSize = 100;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await client.from("words")
+      .select("id, hanzi, pinyin, english, created_at")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw new Error("Couldn’t load the bank. Check the MVP database connection and setup, then retry.");
+    words.push(...data);
+    if (data.length < pageSize) return words;
+  }
+}
+
+export const savedWordsTag = "saved-vocabulary";
+export const readWords = unstable_cache(loadWords, [savedWordsTag, process.env.SUPABASE_URL ?? ""], {
+  tags: [savedWordsTag],
+});
+
+Source file · app/actions.ts
+
+"use server";
+
+import { updateTag } from "next/cache";
+import { generateWords } from "../lib/words/generate";
+import { topicSchema, wordListSchema } from "../lib/words/schema";
+import { insertWords, savedWordsTag } from "../lib/words/store";
+
+// validate the input, verify the API key exists, and call the generation service.
+
+export async function generateAction(input: unknown) {
+  const topic = topicSchema.safeParse(input);
+  if (!topic.success) return { error: topic.error.issues[0].message };
+  if (!process.env.OPENAI_API_KEY) return { error: "Set OPENAI_API_KEY in the MVP’s .env.local, then retry." };
+
+  try {
+    return { words: await generateWords(topic.data) };
+  } catch {
+    return { error: "Couldn’t generate a valid word list. Try again or rephrase your topic. If this persists, check your OpenAI key and model access." };
+  }
+}
+
+export async function saveAction(input: unknown) {
+  const selection = wordListSchema.safeParse(input);
+  if (!selection.success) return { error: "Choose one to five words with hanzi, pinyin and an English meaning." };
+
+  try {
+    const result = await insertWords(selection.data);
+    updateTag(savedWordsTag);
+    return result;
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "Couldn’t save the selection. Try again." };
+  }
+}
+
+Source file · app/bank/page.tsx
+
+import Link from "next/link";
+import { PlayWord } from "../play-word";
+import { readWords, type SavedWord } from "../../lib/words/store";
+
+export const dynamic = "force-dynamic";
+
+export default async function WordBank() {
+  let words: SavedWord[];
+  try {
+    words = await readWords();
+  } catch (error) {
+    return (
+      <>
+        <h1>Word Bank</h1>
+        <p role="alert">{error instanceof Error ? error.message : "Couldn’t read the word bank."}</p>
+        <a href="/bank">Retry</a>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <h1>Word Bank</h1>
+      {words.length === 0 ? (
+        <div className="panel">
+          <h2>Your bank is empty</h2>
+          <Link href="/">Add your first words</Link>
+        </div>
+      ) : (
+        <div className="panel">
+          <h2>Saved words</h2>
+          <Link href="/practice">Start Practice</Link>
+          <ul>
+            {words.map(word => (
+              <li key={word.id} className="word-row">
+                <strong lang="zh-Hans">{word.hanzi}</strong>
+                <span lang="zh-Latn">{word.pinyin}</span>
+                <span>{word.english}</span>
+                <PlayWord id={word.id} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
+Source file · app/practice/page.tsx
+
+import Link from "next/link";
+import { readWords, type SavedWord } from "../../lib/words/store";
+import { Practice } from "./practice";
+
+export const dynamic = "force-dynamic";
+
+export default async function PracticePage() {
+  let words: SavedWord[];
+  try {
+    words = await readWords();
+  } catch {
+    return <><h1>Practice</h1><p role="alert">Couldn’t load your words.</p><a href="/practice">Retry</a></>;
+  }
+
+  return (
+    <>
+      <h1>Practice</h1>
+      {words.length > 0 ? <Practice words={words.reverse()} /> : (
+        <div className="panel">
+          <h2>Your bank is empty</h2>
+          <Link href="/">Add your first words</Link>
+        </div>
+      )}
+    </>
+  );
+}
+
+Source file · app/add-words.tsx
+
+"use client";
+
+import Link from "next/link";
+import { useState, useTransition, type FormEvent } from "react";
+import type { Word } from "../lib/words/schema";
+import { generateAction, saveAction } from "./actions";
+
+export function AddWords() {
+  const [topic, setTopic] = useState("");
+  const [words, setWords] = useState<Word[]>([]);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [error, setError] = useState("");
+  const [receipt, setReceipt] = useState("");
+  const [generating, startGeneration] = useTransition();
+  const [saving, startSave] = useTransition();
+  const busy = generating || saving;
+
+  function generate(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    setReceipt("");
+    setWords([]);
+    setSelected([]);
+    startGeneration(async () => {
+      try {
+        const result = await generateAction(topic);
+        if (result.words) setWords(result.words);
+        else setError(result.error);
+      } catch {
+        setError("The request was interrupted. Try generating again.");
+      }
+    });
+  }
+
+  function save() {
+    setError("");
+    setReceipt("");
+    startSave(async () => {
+      try {
+        const result = await saveAction(selected.map(index => words[index]));
+        if ("error" in result) setError(result.error);
+        else setReceipt(`Added ${result.added}. Already in bank: ${result.skipped}.`);
+      } catch {
+        setError("Couldn’t confirm the save. You can retry the same selection.");
+      }
+    });
+  }
+
+  function toggle(index: number) {
+    setReceipt("");
+    setSelected(current => current.includes(index)
+      ? current.filter(item => item !== index)
+      : [...current, index]);
+  }
+
+  return (
+    <>
+      <form onSubmit={generate} className="panel">
+        <label htmlFor="topic">Topic or English words</label>
+        <p id="topic-help">Generate up to five Mandarin words, then choose which to save.</p>
+        <textarea id="topic" aria-describedby="topic-help" placeholder="e.g. ordering tea"
+          value={topic} onChange={event => setTopic(event.target.value)} maxLength={300} required disabled={busy} />
+        <button disabled={busy || !topic.trim()}>{generating ? "Generating…" : "Generate words"}</button>
+      </form>
+
+      {words.length > 0 && (
+        <section className="panel">
+          <h2>Choose words to save</h2>
+          <ul>
+            {words.map((word, index) => (
+              <li key={index}>
+                <label className="word-row">
+                  <input type="checkbox" checked={selected.includes(index)} disabled={busy} onChange={() => toggle(index)} />
+                  <strong lang="zh-Hans">{word.hanzi}</strong>
+                  <span lang="zh-Latn">{word.pinyin}</span>
+                  <span>{word.english}</span>
+                </label>
+              </li>
+            ))}
+          </ul>
+          <button type="button" onClick={save} disabled={busy || !selected.length}>
+            {saving ? "Saving…" : `Save selected (${selected.length})`}
+          </button>
+        </section>
+      )}
+      <div role="status">
+        {receipt && <p>{receipt} <Link href="/bank">Open Word Bank</Link></p>}
+      </div>
+      {error && <p role="alert">{error}</p>}
+    </>
+  );
+}
+
+Source file · app/practice/practice.tsx
+
+"use client";
+
+import { useState } from "react";
+import type { SavedWord } from "../../lib/words/store";
+import { PlayWord } from "../play-word";
+import { Tutor } from "./tutor";
+
+type Direction = "Hear → meaning" | "English → say it";
+type Grade = "Again" | "Got it";
+
+function focusHeading(heading: HTMLHeadingElement | null) {
+  heading?.focus();
+}
+
+export function Practice({ words }: { words: SavedWord[] }) {
+  const [direction, setDirection] = useState<Direction | null>(null);
+  const [queue, setQueue] = useState(words);
+  const [turn, setTurn] = useState(0);
+  const current = queue[0];
+
+  function start(choice: Direction) {
+    setDirection(choice);
+    setQueue(words);
+    setTurn(0);
+  }
+
+  function grade(choice: Grade) {
+    const remaining = queue.slice(1);
+    if (choice === "Again") remaining.push(current);
+    setQueue(remaining);
+    // A fresh card resets reveal, audio and tutor history, including on a repeated word.
+    setTurn(turn + 1);
+  }
+
+  if (!direction) {
+    return (
+      <section className="panel">
+        <h2>Choose a direction</h2>
+        <div className="actions">
+          <button onClick={() => start("Hear → meaning")}>Hear → meaning</button>
+          <button onClick={() => start("English → say it")}>English → say it</button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!current) {
+    return (
+      <section className="panel">
+        <h2 tabIndex={-1} ref={focusHeading}>Round complete</h2>
+        <button onClick={() => setDirection(null)}>Practice again</button>
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel" key={turn}>
+      <h2 tabIndex={-1} ref={focusHeading}>{direction}</h2>
+      <p>{queue.length} {queue.length === 1 ? "word" : "words"} left</p>
+      <PracticeCard word={current} direction={direction} grade={grade} />
+    </section>
+  );
+}
+
+function PracticeCard({ word, direction, grade }: {
+  word: SavedWord;
+  direction: Direction;
+  grade: (choice: Grade) => void;
+}) {
+  const [revealed, setRevealed] = useState(false);
+  const englishFirst = direction === "English → say it";
+  return (
+    <>
+      {englishFirst && <p className="practice-word">{word.english}</p>}
+      {revealed && (
+        <div aria-live="polite">
+          <strong className="practice-word" lang="zh-Hans">{word.hanzi}</strong>
+          <p lang="zh-Latn">{word.pinyin}</p>
+          {!englishFirst && <p>{word.english}</p>}
+        </div>
+      )}
+      <div className="actions">
+        <PlayWord id={word.id}
+          label={englishFirst && !revealed ? "Reveal and play" : "Play"}
+          onPlay={englishFirst ? () => setRevealed(true) : undefined} />
+        {!englishFirst && !revealed && <button onClick={() => setRevealed(true)}>Reveal</button>}
+        {revealed && <>
+          <button onClick={() => grade("Again")}>Again</button>
+          <button onClick={() => grade("Got it")}>Got it</button>
+        </>}
+      </div>
+      {revealed && <Tutor wordId={word.id} />}
+    </>
+  );
+}
+
+Source file · scripts/benchmark-word-bank.mjs
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { chromium } from "playwright-core";
+
+const [mode, topic] = process.argv.slice(2);
+assert.ok(["baseline", "compare", "freshness"].includes(mode),
+  "Use baseline, compare, or freshness followed by a topic for Add Words.");
+const baseline = { port: process.env.BASELINE_PORT ?? 3125, log: process.env.BASELINE_READ_LOG };
+const cached = { port: process.env.CACHED_PORT ?? 3126, log: process.env.CACHED_READ_LOG };
+const origin = server => `http://127.0.0.1:${server.port}`;
+
+function reads(server) {
+  const statuses = readFileSync(server.log, "utf8").trim().split(/\s+/).filter(Boolean);
+  assert.ok(statuses.every(s => /^2\d\d$/.test(s)), "Supabase read failed");
+  return statuses.length;
+}
+
+// Mark the first hanzi before paint, even when Next streams it in a hidden subtree.
+// Edge reports its actual viewport paint on the document's navigation clock.
+function observeWordPaint() {
+  new PerformanceObserver(list => {
+    for (const entry of list.getEntries()) {
+      if (entry.identifier === "first-saved-word" && entry.intersectionRect.height > 0) {
+        window.wordPaint ??= { ms: entry.renderTime, hanzi: entry.element.textContent };
+      }
+    }
+  }).observe({ type: "element", buffered: true });
+  const observer = new MutationObserver(() => {
+    const word = document.querySelector(".word-row strong");
+    if (word) {
+      word.setAttribute("elementtiming", "first-saved-word");
+      observer.disconnect();
+    }
+  });
+  observer.observe(document, { childList: true, subtree: true });
+}
+
+async function freshPage(browser) {
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  // Direct document loads only. Link prefetches would contaminate read counts.
+  await context.route(url => url.searchParams.has("_rsc"), route => route.abort());
+  return context.newPage();
+}
+
+async function bank(browser, server, label) {
+  const page = await freshPage(browser);
+  try {
+    await page.addInitScript(observeWordPaint);
+    const before = reads(server);
+    await page.goto(origin(server) + "/bank");
+    await page.waitForFunction(() => window.wordPaint);
+    const paint = await page.evaluate(() => window.wordPaint);
+    const rows = await page.locator("li.word-row").evaluateAll(items => items.map(row =>
+      Array.from(row.querySelectorAll("strong, span[lang], strong + span + span"), el => el.textContent)));
+    assert.equal(rows[0][0], paint.hanzi);
+    assert.ok(paint.ms > 0);
+    const digest = createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+    const result = { label, ms: paint.ms, reads: reads(server) - before, words: rows.length, digest };
+    console.log(JSON.stringify(result));
+    return { ...result, rows };
+  } finally {
+    await page.context().close();
+  }
+}
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2;
+}
+
+async function compare(browser) {
+  const initial = await bank(browser, baseline, "baseline warm-up");
+  const fill = await bank(browser, cached, "first cache fill");
+  assert.equal(fill.digest, initial.digest);
+  const expectedReads = 1 + Math.floor(initial.words / 100);
+  assert.equal(initial.reads, expectedReads);
+  assert.equal(fill.reads, expectedReads, "Start with an empty comparison cache");
+  const before = [], after = [];
+  for (let i = 1; i <= 10; i++) {
+    const a = await bank(browser, baseline, `baseline ${i}`);
+    const b = await bank(browser, cached, `warm ${i}`);
+    for (const visit of [a, b]) assert.equal(visit.digest, initial.digest);
+    assert.equal(a.reads, expectedReads);
+    assert.equal(b.reads, 0);
+    before.push(a.ms);
+    after.push(b.ms);
+  }
+  const a = median(before), b = median(after);
+  console.log({ baselineMedian: a, warmMedian: b, reductionPercent: 100 * (a - b) / a });
+}
+
+async function freshness(browser) {
+  assert.ok(topic, "Supply a generation topic with a new word to save");
+  const old = await bank(browser, cached, "before save");
+  assert.equal(old.reads, 0, "Start with a warm cache");
+  const page = await freshPage(browser);
+  try {
+    await page.goto(origin(cached));
+    await page.getByLabel("Topic or English words").fill(topic);
+    await page.getByRole("button", { name: "Generate words" }).click();
+    await page.getByRole("checkbox").first().waitFor({ timeout: 90000 });
+    const choices = page.locator("label.word-row");
+    const names = await choices.locator("strong").allTextContents();
+    const index = names.findIndex(name => !old.rows.some(row => row[0] === name));
+    assert.ok(index >= 0, "Choose a topic with a new word");
+    await choices.nth(index).getByRole("checkbox").check();
+    await page.getByRole("button", { name: "Save selected (1)" }).click();
+    await page.getByText("Added 1. Already in bank: 0.", { exact: false }).waitFor();
+    const next = await bank(browser, cached, "next bank after save");
+    assert.equal(next.rows[0][0], names[index]);
+    assert.deepEqual(next.rows.slice(1), old.rows);
+    assert.equal(next.reads, 1 + Math.floor(next.words / 100));
+    const practice = await freshPage(browser);
+    try {
+      const before = reads(cached);
+      await practice.goto(origin(cached) + "/practice");
+      await practice.getByRole("button", { name: "Hear → meaning" }).click();
+      for (const [hanzi, pinyin, english] of [...next.rows].reverse()) {
+        await practice.getByRole("button", { name: "Reveal", exact: true }).click();
+        const card = practice.locator('[aria-live="polite"]').filter({ has: practice.locator("strong.practice-word") });
+        assert.equal(await card.locator("strong").innerText(), hanzi);
+        assert.equal(await card.locator('[lang="zh-Latn"]').innerText(), pinyin);
+        assert.equal(await card.locator("p").last().innerText(), english);
+        await practice.getByRole("button", { name: "Got it" }).click();
+      }
+      await practice.getByRole("heading", { name: "Round complete" }).waitFor();
+      assert.equal(reads(cached) - before, 0);
+      console.log({ added: next.rows[0], practiceCards: next.words, practiceReads: 0 });
+    } finally {
+      await practice.context().close();
+    }
+  } finally {
+    await page.context().close();
+  }
+}
+
+const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL ?? "msedge" });
+try {
+  console.log(`Browser ${browser.version()}, Node ${process.version}`);
+  if (mode === "baseline") await bank(browser, baseline, "initial production baseline");
+  if (mode === "compare") await compare(browser);
+  if (mode === "freshness") await freshness(browser);
+} finally {
+  await browser.close();
+}
+
+Source file · scripts/bank-read-counter.mjs
+
+// Preload on each dedicated next start process. Count actual PostgREST responses.
+import { subscribe } from "node:diagnostics_channel";
+import { appendFileSync } from "node:fs";
+
+const origin = new URL(process.env.SUPABASE_URL).origin;
+subscribe("undici:request:headers", ({ request, response }) => {
+  if (request.origin !== origin || request.method !== "GET") return;
+  const url = new URL(request.path, origin);
+  if (url.pathname === "/rest/v1/words"
+      && url.searchParams.get("select") === "id,hanzi,pinyin,english,created_at") {
+    appendFileSync(process.env.BANK_READ_LOG, response.statusCode + "\n");
+  }
+});

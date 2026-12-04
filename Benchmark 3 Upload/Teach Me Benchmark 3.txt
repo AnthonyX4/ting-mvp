@@ -1,0 +1,424 @@
+Tīng · Teach me Benchmark 3
+
+Act as my coding tutor. Ask one question at a time and wait for my answer. Start by asking me to predict what still happens on the second click for 桥 (qiáo, bridge). Use the measured times and the actual code below when giving feedback. If I get stuck, give me one hint before explaining.
+
+Walk me from PlayWord.play() through the lookup, the hash, Storage and Gemini, and back to the first playing event. Have me point to the two timestamps and the check that matches the response to the audio element. Ask how we know the repeat reached the server and what work the cache saves. Then use the ten pairs to help me compute the two medians and the percentage reduction. Finish by asking me to explain the result and its limits in two sentences for an interview.
+
+README.md · Results, walkthrough and reproduction
+
+#### Word Bank playback start
+
+**Cached pronunciations started playing 2,074 ms sooner at the median.** Across ten words, the cold median was 2,853 ms and the warm median was 779 ms, a **72.7% reduction**. All ten words started sooner on their second play.
+
+| Workload | Verified pairs | Cold median (ms) | Warm median (ms) | Difference (ms) | Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Batch 1 · travel | 5/5 | 3,056 | 781 | 2,275 | 74.4% |
+| Batch 2 · outdoors | 5/5 | 2,810 | 777 | 2,033 | 72.3% |
+| Both batches pooled | 10/10 | 2,853 | 779 | 2,074 | 72.7% |
+
+Each row below is one saved word clicked twice in succession. The column headings give the observed `X-Audio-Source` for every timing. The dedicated server also logged ten Gemini calls, one per distinct WAV path.
+
+| Batch | Saved word | First click · `gemini` (ms) | Repeat click · `storage` (ms) |
+| ---: | --- | ---: | ---: |
+| 1 | 桥 · bridge | 3,259 | 1,065 |
+| 1 | 站台 · platform | 2,586 | 600 |
+| 1 | 指南针 · compass | 3,077 | 541 |
+| 1 | 候车室 · waiting room | 3,025 | 903 |
+| 1 | 人行天桥 · pedestrian overpass | 3,056 | 781 |
+| 2 | 湖 · lake | 2,768 | 777 |
+| 2 | 帐篷 · tent | 2,706 | 483 |
+| 2 | 望远镜 · telescope | 2,857 | 590 |
+| 2 | 登山鞋 · hiking boots | 2,810 | 831 |
+| 2 | 自然公园 · nature park | 2,849 | 837 |
+
+**Failures:** 0 of 20 clicks. Every row produced two successful audio responses for the same word ID and two first `playing` events. The script reports failed clicks and calculates medians over complete, source-verified pairs. The pooled percentage uses all ten cold and all ten warm times: `100 × (2853 − 779) / 2853`.
+
+**Environment and timing.** Measured December 3, 2026 on Windows with Node 22.19.0, Next.js 16.4.6 in production mode on localhost port 3117, and headless Edge 158.0.4370.45. The app used live Supabase and Gemini `gemini-3.8-flash-tts` with voice Kore. Each click ran in a fresh browser context with the HTTP cache disabled and service workers blocked. After the bank loaded, a capture listener on the actual Play button started the browser clock. The first `playing` event on that row’s audio element stopped it. Times are rounded to milliseconds. This measures browser playback onset. Speaker output latency is outside the measurement.
+
+**Follow 桥 (*qiáo*, bridge) through both clicks.**
+
+1. In the Word Bank, clicking **Play** starts the timer. The button sets the audio element’s source to `/api/word-audio?id=20` and calls `audio.play()`. [Word Bank](app/bank/page.tsx) · [Play button](app/play-word.tsx)
+2. The route looks up ID 20 to get 桥 and *qiáo*. The audio service hashes the speech request, including the pronunciation instructions, model, voice, language and format. Those inputs give both clicks the same WAV filename. [Audio route](app/api/word-audio/route.ts) · [Word lookup](lib/words/store.ts) · [Audio service](lib/audio.ts)
+3. On the first click, Storage reports the file missing. Gemini synthesizes 桥, the server uploads the WAV, then returns the audio with `X-Audio-Source: gemini`. Edge buffers enough to start and fires `playing` at **3,259 ms**.
+4. On the repeat click, the server still reads the word, computes the hash and contacts Storage. This time it downloads the saved WAV and returns `X-Audio-Source: storage`. Edge starts playback at **1,065 ms**, **2,194 ms sooner**. The cache saves synthesis and upload. The measured difference includes ordinary network and browser variation.
+
+**Reproduce with fresh words**
+
+1. Using the credentials in Local setup, save two batches of five previously unplayed words with unique hanzi and varied lengths. Choose both lists before measuring. The ten words above now have cached clips in the measured bank.
+2. Run `npm run build`, then `npm start -- --port 3117` in Git Bash. Leave the production server running.
+3. In a second terminal, run the command below with your two comma-separated lists of saved hanzi. It uses installed Edge by default. The runner prints the expected and observed source, elapsed time, and response URL for each click, followed by batch and pooled medians. Stop the server with Ctrl+C after the run. [Playback benchmark](scripts/benchmark-playback.mjs)
+
+   ```bash
+   node scripts/benchmark-playback.mjs 3117 "桥,站台,指南针,候车室,人行天桥" "湖,帐篷,望远镜,登山鞋,自然公园"
+   ```
+
+scripts/benchmark-playback.mjs
+
+import assert from "node:assert/strict";
+import { chromium } from "playwright-core";
+
+const [port, ...lists] = process.argv.slice(2);
+assert.ok(/^\d+$/.test(port) && lists.length === 2,
+  "Usage: node scripts/benchmark-playback.mjs PORT WORD,WORD,... WORD,WORD,...");
+const batches = lists.map(list => list.split(",").map(word => word.trim()));
+const words = batches.flat();
+assert.ok(words.every(Boolean) && new Set(words).size === words.length,
+  "Choose distinct, unplayed words for both batches.");
+const origin = `http://127.0.0.1:${port}`;
+
+// Runs in the page. Both events belong to the same Word Bank row.
+function armTimer(row) {
+  const audio = row.querySelector("audio");
+  row.querySelector("button").addEventListener("click", () => {
+    const started = performance.now();
+    audio.addEventListener("playing", () => {
+      window.playback = { ms: Math.round(performance.now() - started), url: audio.currentSrc };
+    }, { once: true });
+    audio.addEventListener("error", () => {
+      window.playback = { error: `Media error ${audio.error?.code}`, url: audio.currentSrc };
+    }, { once: true });
+  }, { once: true, capture: true });
+}
+
+async function play(browser, word, expectedSource, coldUrl) {
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  const result = { word, source: null, ms: null };
+  try {
+    const page = await context.newPage();
+    const session = await context.newCDPSession(page);
+    await session.send("Network.enable");
+    await session.send("Network.setCacheDisabled", { cacheDisabled: true });
+    await page.goto(origin + "/bank", { waitUntil: "networkidle" });
+    const row = page.getByRole("listitem").filter({ has: page.getByText(word, { exact: true }) });
+    await row.evaluate(armTimer);
+
+    const responses = [];
+    page.on("response", response => {
+      if (new URL(response.url()).pathname === "/api/word-audio") responses.push(response);
+    });
+    await row.getByRole("button", { name: "Play", exact: true }).click();
+    await page.waitForFunction(() => window.playback, null, { timeout: 90000 });
+    const playback = await page.evaluate(() => window.playback);
+    result.ms = playback.ms ?? null;
+    result.url = playback.url;
+    assert.equal(responses.length, 1, "Expected one word-audio response for this click.");
+    const [response] = responses;
+    result.source = await response.headerValue("x-audio-source");
+    assert.equal(response.url(), playback.url, "Response must belong to the measured audio.");
+    assert.ok(response.ok(), `Audio HTTP ${response.status()}`);
+    if (playback.error) throw new Error(playback.error);
+    assert.equal(result.source, expectedSource, `Expected ${expectedSource}, got ${result.source}`);
+    if (coldUrl) assert.equal(playback.url, coldUrl, "Repeated click used a different word ID.");
+  } catch (error) {
+    result.error = error.message;
+  } finally {
+    await context.close();
+  }
+  console.log(JSON.stringify({ expectedSource, ...result }));
+  return result;
+}
+
+function median(times) {
+  const sorted = [...times].sort((a, b) => a - b);
+  return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2;
+}
+
+function summarize(label, pairs) {
+  const valid = pairs.filter(({ cold, warm }) => !cold.error && !warm.error);
+  console.log(`${label}: ${valid.length}/${pairs.length} verified pairs`);
+  if (valid.length < pairs.length) process.exitCode = 1;
+  if (!valid.length) return;
+  const cold = median(valid.map(pair => pair.cold.ms));
+  const warm = median(valid.map(pair => pair.warm.ms));
+  console.log(`Cold ${cold} ms, warm ${warm} ms, ${cold - warm} ms sooner, ${(100 * (cold - warm) / cold).toFixed(1)}% reduction`);
+}
+
+const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL ?? "msedge" });
+try {
+  console.log(`Browser ${browser.version()}, Node ${process.version}, ${process.platform}`);
+  const allPairs = [];
+  for (const [index, batch] of batches.entries()) {
+    const pairs = [];
+    for (const word of batch) {
+      const cold = await play(browser, word, "gemini");
+      const warm = await play(browser, word, "storage", cold.url);
+      pairs.push({ cold, warm });
+    }
+    summarize(`Batch ${index + 1}`, pairs);
+    allPairs.push(...pairs);
+  }
+  summarize("Pooled", allPairs);
+} finally {
+  await browser.close();
+}
+
+app/bank/page.tsx
+
+import Link from "next/link";
+import { PlayWord } from "../play-word";
+import { readWords, type SavedWord } from "../../lib/words/store";
+
+export const dynamic = "force-dynamic";
+
+export default async function WordBank() {
+  let words: SavedWord[];
+  try {
+    words = await readWords();
+  } catch (error) {
+    return (
+      <>
+        <h1>Word Bank</h1>
+        <p role="alert">{error instanceof Error ? error.message : "Couldn’t read the word bank."}</p>
+        <a href="/bank">Retry</a>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <h1>Word Bank</h1>
+      {words.length === 0 ? (
+        <div className="panel">
+          <h2>Your bank is empty</h2>
+          <Link href="/">Add your first words</Link>
+        </div>
+      ) : (
+        <div className="panel">
+          <h2>Saved words</h2>
+          <Link href="/practice">Start Practice</Link>
+          <ul>
+            {words.map(word => (
+              <li key={word.id} className="word-row">
+                <strong lang="zh-Hans">{word.hanzi}</strong>
+                <span lang="zh-Latn">{word.pinyin}</span>
+                <span>{word.english}</span>
+                <PlayWord id={word.id} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
+app/play-word.tsx
+
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+
+export function PlayWord({ id, label = "Play", onPlay }: {
+  id: number;
+  label?: string;
+  onPlay?: () => void;
+}) {
+  const player = useRef<HTMLAudioElement>(null);
+  const [status, setStatus] = useState<"ready" | "loading" | "playing" | "error">("ready");
+
+  useEffect(() => {
+    const audio = player.current;
+    return () => {
+      audio?.pause();
+      audio?.removeAttribute("src");
+      audio?.load();
+    };
+  }, []);
+
+  function play() {
+    const audio = player.current;
+    if (!audio) return;
+    onPlay?.();
+    setStatus("loading");
+    audio.src = `/api/word-audio?id=${id}`;
+    void audio.play().catch(() => setStatus("error"));
+  }
+
+  const busy = status === "loading" || status === "playing";
+  return (
+    <span className="play-word">
+      <audio ref={player} preload="none" onPlaying={() => setStatus("playing")}
+        onEnded={() => setStatus("ready")} onError={() => setStatus("error")} />
+      <button type="button" disabled={busy} onClick={play}>
+        {status === "loading" && "Loading…"}
+        {status === "playing" && "Playing…"}
+        {status === "error" && "Retry audio"}
+        {status === "ready" && label}
+      </button>
+      {status === "error" && <span role="alert">Couldn’t play this word.</span>}
+    </span>
+  );
+}
+
+app/api/word-audio/route.ts
+
+import { getWordAudio } from "../../../lib/audio";
+import { readPronunciation } from "../../../lib/words/store";
+
+export async function GET(request: Request) {
+  const id = Number(new URL(request.url).searchParams.get("id"));
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return new Response("Choose a saved word.", { status: 400 });
+  }
+
+  try {
+    const word = await readPronunciation(id);
+    if (!word) return new Response("Word not found.", { status: 404 });
+    const { audio, source } = await getWordAudio(word);
+    return new Response(audio, { headers: {
+      "Content-Type": "audio/wav",
+      "Cache-Control": "private, no-store",
+      "X-Audio-Source": source,
+    } });
+  } catch {
+    return new Response("Couldn’t load the pronunciation. Try again.", { status: 502 });
+  }
+}
+
+lib/words/store.ts
+
+import "server-only";
+import { database } from "../supabase";
+import type { Word } from "./schema";
+
+export type SavedWord = Word & { id: number; created_at: string };
+
+export async function readPronunciation(id: number) {
+  const { data, error } = await database().from("words")
+    .select("hanzi, pinyin").eq("id", id).maybeSingle();
+  if (error) throw new Error("Couldn’t read the saved word.");
+  return data as Pick<Word, "hanzi" | "pinyin"> | null;
+}
+
+export async function insertWords(words: Word[]) {
+  // The unique constraint decides which rows win, even across simultaneous saves.
+  const { data, error } = await database().from("words")
+    .upsert(words, { onConflict: "hanzi,pinyin", ignoreDuplicates: true })
+    .select("id");
+  if (error) throw new Error("Couldn’t save words. Check the MVP database connection and setup, then retry.");
+  return { added: data.length, skipped: words.length - data.length };
+}
+
+export async function readWords(): Promise<SavedWord[]> {
+  const client = database();
+  const words: SavedWord[] = [];
+  const pageSize = 100;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await client.from("words")
+      .select("id, hanzi, pinyin, english, created_at")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw new Error("Couldn’t load the bank. Check the MVP database connection and setup, then retry.");
+    words.push(...data);
+    if (data.length < pageSize) return words;
+  }
+}
+
+lib/audio.ts
+
+import "server-only";
+import { createHash } from "node:crypto";
+import { google } from "@ai-sdk/google";
+import { generateSpeech } from "ai";
+import { database } from "./supabase";
+import type { Word } from "./words/schema";
+
+type Pronunciation = Pick<Word, "hanzi" | "pinyin">;
+
+function speechRequest(word: Pronunciation) {
+  return {
+    model: "gemini-3.8-flash-tts",
+    voice: "Kore",
+    language: "cmn-CN",
+    outputFormat: "wav",
+    text: word.hanzi,
+    instructions: `Speak only the given word in Standard Mandarin, pronounced ${word.pinyin}. Say it once, clearly, with accurate tones.`,
+  };
+}
+
+type Clip = { audio: Blob; source: "storage" | "gemini" };
+
+async function loadClip(path: string, request: ReturnType<typeof speechRequest>): Promise<Clip> {
+  const bucket = database().storage.from("word-audio");
+  const { data, error } = await bucket.download(path);
+  if (data) return { audio: data, source: "storage" };
+
+  // Only a missing object should spend a synthesis call.
+  if (!error || !("code" in error) || error.code !== "NoSuchKey") {
+    throw new Error("Couldn’t read the audio cache.");
+  }
+
+  console.info("[word-audio] Calling Gemini for", path);
+  const result = await generateSpeech({
+    ...request,
+    model: google.speech(request.model),
+    maxRetries: 0,
+  });
+  const audio = new Blob([new Uint8Array(result.audio.uint8Array)], { type: "audio/wav" });
+  const saved = await bucket.upload(path, audio, { contentType: "audio/wav" });
+  if (saved.error) throw new Error("Couldn’t save the pronunciation.");
+  return { audio, source: "gemini" };
+}
+
+// Overlapping clicks share the same work on the local server. Finished clips live in Storage.
+const pending = new Map<string, Promise<Clip>>();
+
+export function getWordAudio(word: Pronunciation): Promise<Clip> {
+  const request = speechRequest(word);
+  const hash = createHash("sha256").update(JSON.stringify(request)).digest("hex");
+  const path = `${hash}.wav`;
+  const existing = pending.get(path);
+  if (existing) return existing;
+
+  const clip = loadClip(path, request).finally(() => pending.delete(path));
+  pending.set(path, clip);
+  return clip;
+}
+
+scripts/check-tea-audio.mjs
+
+import assert from "node:assert/strict";
+import { createClient } from "@supabase/supabase-js";
+
+const database = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY);
+const benchmark = process.argv.includes("--benchmark");
+const port = process.argv.slice(2).find(arg => arg !== "--benchmark") ?? "3100";
+const query = database.from("words").select("id, hanzi, pinyin");
+const { data: words, error } = benchmark
+  ? await query.order("id", { ascending: false }).limit(5)
+  : await query.eq("hanzi", "茶").eq("pinyin", "chá");
+if (error) throw new Error(error.message);
+assert.equal(words.length, benchmark ? 5 : 1,
+  benchmark ? "Save five new words before benchmarking." : "Save 茶 (chá) for this check.");
+
+async function play(number, word) {
+  const endpoint = `http://127.0.0.1:${port}/api/word-audio?id=${word.id}`;
+  const response = await fetch(endpoint, { cache: "no-store" });
+  assert.equal(response.status, 200, `Request ${number} failed`);
+  const source = response.headers.get("X-Audio-Source");
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.equal(bytes.toString("ascii", 0, 4), "RIFF");
+  assert.equal(bytes.toString("ascii", 8, 12), "WAVE");
+  console.log(`Play ${number}: ${word.hanzi} (${word.pinyin}), ${source}, ${bytes.length} WAV bytes`);
+  return { source, bytes };
+}
+
+const firstClips = new Map();
+const counts = { gemini: 0, storage: 0 };
+let plays = 0;
+for (let pass = 1; pass <= (benchmark ? 3 : 2); pass++) {
+  for (const word of words) {
+    const { source, bytes } = await play(++plays, word);
+    assert.ok(source === "gemini" || source === "storage", "Missing or unknown X-Audio-Source.");
+    counts[source]++;
+    if (pass === 1) {
+      if (benchmark) assert.equal(source, "gemini", `${word.hanzi} was already cached. Save five unplayed words and rerun.`);
+      firstClips.set(word.id, bytes);
+    } else {
+      assert.equal(source, "storage");
+      assert.ok(bytes.equals(firstClips.get(word.id)), `The recording for ${word.hanzi} changed.`);
+    }
+  }
+}
+console.log(`${plays} plays: ${counts.gemini} Gemini, ${counts.storage} storage.`);
